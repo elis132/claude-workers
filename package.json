@@ -1,0 +1,19 @@
+{
+  "name": "claude-workers",
+  "version": "1.0.0",
+  "description": "Windows-compatible MCP server for orchestrating parallel Claude Code workers",
+  "type": "module",
+  "main": "server.js",
+  "bin": {
+    "claude-workers": "./server.js"
+  },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "keywords": ["mcp", "claude", "workers", "orchestration"],
+  "author": "Built with Claude Code",
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0"
+  }
+}
