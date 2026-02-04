@@ -13,21 +13,25 @@ import {
   ListToolsRequestSchema,
   CallToolRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
-import { spawn } from "child_process";
+import { spawn, execSync } from "child_process";
 import { EventEmitter } from "events";
 import fs from "fs";
 import path from "path";
 import os from "os";
 
-// ─── State Management ────────────────────────────────────────────────────────
+// ─── Constants ───────────────────────────────────────────────────────────────
 
 const STATE_FILE = path.join(os.homedir(), ".claude-workers", "state.json");
+const MAX_OUTPUT_SIZE = 500000; // 500KB max output per worker
+const MAX_WORKERS = 10; // Max concurrent workers
+const DEFAULT_TIMEOUT = 600000; // 10 minutes
+
+// ─── State Management ────────────────────────────────────────────────────────
 
 class StateManager {
   constructor() {
     this.session = null;
     this.features = new Map();
-    this.workers = new Map();
     this.constraints = [];
     this.checkpoints = [];
     this.logs = [];
@@ -59,7 +63,7 @@ class StateManager {
         features: Array.from(this.features.entries()),
         constraints: this.constraints,
         checkpoints: this.checkpoints,
-        logs: this.logs.slice(-500), // Keep last 500 logs
+        logs: this.logs.slice(-500),
       };
       fs.writeFileSync(STATE_FILE, JSON.stringify(data, null, 2));
     } catch (err) {
@@ -80,8 +84,8 @@ class StateManager {
   reset() {
     this.session = null;
     this.features.clear();
-    this.workers.clear();
     this.constraints = [];
+    this.checkpoints = [];
     this.logs = [];
     this.save();
   }
@@ -93,12 +97,21 @@ class WorkerManager extends EventEmitter {
   constructor(state) {
     super();
     this.state = state;
-    this.workers = new Map(); // workerId -> { process, output, status, ... }
+    this.workers = new Map();
     this.workerCounter = 0;
+    this.completedWorkers = []; // Store completed worker summaries
   }
 
   generateId() {
     return `worker-${++this.workerCounter}-${Date.now().toString(36)}`;
+  }
+
+  getRunningCount() {
+    let count = 0;
+    for (const worker of this.workers.values()) {
+      if (worker.status === "running") count++;
+    }
+    return count;
   }
 
   /**
@@ -110,14 +123,23 @@ class WorkerManager extends EventEmitter {
       featureId = null,
       workingDir = process.cwd(),
       model = null,
-      timeout = 600000, // 10 minutes default
+      timeout = DEFAULT_TIMEOUT,
+      allowedTools = null,
+      maxTurns = null,
     } = options;
+
+    // Check concurrent worker limit
+    if (this.getRunningCount() >= MAX_WORKERS) {
+      throw new Error(`Max concurrent workers (${MAX_WORKERS}) reached. Stop some workers first.`);
+    }
 
     const workerId = this.generateId();
 
     // Build claude command args
     const args = ["-p", task, "--dangerously-skip-permissions"];
     if (model) args.push("-m", model);
+    if (allowedTools) args.push("--allowedTools", allowedTools.join(","));
+    if (maxTurns) args.push("--max-turns", String(maxTurns));
 
     this.state.log("info", `Spawning worker ${workerId} for: ${task.substring(0, 50)}...`);
 
@@ -134,49 +156,83 @@ class WorkerManager extends EventEmitter {
       featureId,
       task,
       workingDir,
+      model,
       status: "running",
       startTime: Date.now(),
       output: "",
       stderr: "",
       exitCode: null,
       process: proc,
-      timeout: timeout,
+      timeoutTimer: null,
     };
 
     this.workers.set(workerId, worker);
 
-    // Capture stdout
+    // Capture stdout with size limit
     proc.stdout.on("data", (data) => {
-      worker.output += data.toString();
-      this.emit("output", workerId, data.toString());
+      const chunk = data.toString();
+      if (worker.output.length < MAX_OUTPUT_SIZE) {
+        worker.output += chunk.slice(0, MAX_OUTPUT_SIZE - worker.output.length);
+      }
+      this.emit("output", workerId, chunk);
     });
 
-    // Capture stderr
+    // Capture stderr with size limit
     proc.stderr.on("data", (data) => {
-      worker.stderr += data.toString();
+      const chunk = data.toString();
+      if (worker.stderr.length < 50000) {
+        worker.stderr += chunk.slice(0, 50000 - worker.stderr.length);
+      }
     });
 
     // Handle exit
     proc.on("close", (code) => {
+      // Clear timeout timer
+      if (worker.timeoutTimer) {
+        clearTimeout(worker.timeoutTimer);
+        worker.timeoutTimer = null;
+      }
+
       worker.exitCode = code;
       worker.status = code === 0 ? "completed" : "failed";
       worker.endTime = Date.now();
       worker.duration = worker.endTime - worker.startTime;
+      worker.process = null; // Clear process reference
+
       this.state.log("info", `Worker ${workerId} exited with code ${code}`);
       this.emit("exit", workerId, code);
       this.state.save();
+
+      // Archive to completed workers (keep last 50)
+      this.completedWorkers.push({
+        id: worker.id,
+        featureId: worker.featureId,
+        task: worker.task.substring(0, 100),
+        status: worker.status,
+        exitCode: worker.exitCode,
+        duration: worker.duration,
+        outputLength: worker.output.length,
+      });
+      if (this.completedWorkers.length > 50) {
+        this.completedWorkers.shift();
+      }
     });
 
     proc.on("error", (err) => {
+      if (worker.timeoutTimer) {
+        clearTimeout(worker.timeoutTimer);
+        worker.timeoutTimer = null;
+      }
       worker.status = "error";
       worker.error = err.message;
+      worker.process = null;
       this.state.log("error", `Worker ${workerId} error: ${err.message}`);
       this.emit("error", workerId, err);
     });
 
     // Set timeout
     if (timeout > 0) {
-      setTimeout(() => {
+      worker.timeoutTimer = setTimeout(() => {
         if (worker.status === "running") {
           this.stop(workerId);
           worker.status = "timeout";
@@ -194,15 +250,47 @@ class WorkerManager extends EventEmitter {
    */
   async spawnParallel(tasks, options = {}) {
     const workerIds = [];
+    const errors = [];
+
     for (const task of tasks) {
-      const id = await this.spawn({
-        ...options,
-        task: typeof task === "string" ? task : task.task,
-        featureId: typeof task === "string" ? null : task.featureId,
-      });
-      workerIds.push(id);
+      try {
+        const id = await this.spawn({
+          ...options,
+          task: typeof task === "string" ? task : task.task,
+          featureId: typeof task === "string" ? null : task.featureId,
+        });
+        workerIds.push(id);
+      } catch (err) {
+        errors.push({ task: typeof task === "string" ? task : task.task, error: err.message });
+      }
     }
-    return workerIds;
+
+    return { workerIds, errors };
+  }
+
+  /**
+   * Wait for a worker to complete
+   */
+  async waitFor(workerId, timeoutMs = 300000) {
+    const worker = this.workers.get(workerId);
+    if (!worker) return { error: `Worker ${workerId} not found` };
+    if (worker.status !== "running") return this.getStatus(workerId);
+
+    return new Promise((resolve) => {
+      const timeout = setTimeout(() => {
+        resolve({ error: "Wait timeout", workerId, status: worker.status });
+      }, timeoutMs);
+
+      const checkComplete = () => {
+        if (worker.status !== "running") {
+          clearTimeout(timeout);
+          resolve(this.getStatus(workerId));
+        } else {
+          setTimeout(checkComplete, 1000);
+        }
+      };
+      checkComplete();
+    });
   }
 
   /**
@@ -217,12 +305,14 @@ class WorkerManager extends EventEmitter {
       featureId: worker.featureId,
       status: worker.status,
       task: worker.task,
+      model: worker.model,
+      workingDir: worker.workingDir,
       startTime: worker.startTime,
       endTime: worker.endTime,
       duration: worker.duration || (Date.now() - worker.startTime),
       exitCode: worker.exitCode,
       outputLength: worker.output.length,
-      output: worker.output.slice(-10000), // Last 10k chars
+      output: worker.output.slice(-10000),
       stderr: worker.stderr.slice(-2000),
       error: worker.error,
     };
@@ -247,9 +337,15 @@ class WorkerManager extends EventEmitter {
     if (!worker || !worker.process) return false;
 
     try {
+      // Clear timeout timer
+      if (worker.timeoutTimer) {
+        clearTimeout(worker.timeoutTimer);
+        worker.timeoutTimer = null;
+      }
+
       // On Windows, we need to kill the process tree
       if (process.platform === "win32") {
-        spawn("taskkill", ["/pid", worker.process.pid, "/f", "/t"], { shell: true });
+        spawn("taskkill", ["/pid", String(worker.process.pid), "/f", "/t"], { shell: true });
       } else {
         worker.process.kill("SIGTERM");
       }
@@ -266,9 +362,40 @@ class WorkerManager extends EventEmitter {
    * Stop all workers
    */
   stopAll() {
-    for (const [id] of this.workers) {
-      this.stop(id);
+    let stopped = 0;
+    for (const [id, worker] of this.workers) {
+      if (worker.status === "running") {
+        if (this.stop(id)) stopped++;
+      }
     }
+    return stopped;
+  }
+
+  /**
+   * Clean up completed workers (free memory)
+   */
+  cleanup(keepLast = 10) {
+    const toRemove = [];
+    let kept = 0;
+
+    // Sort by end time descending
+    const sorted = Array.from(this.workers.entries())
+      .filter(([_, w]) => w.status !== "running")
+      .sort((a, b) => (b[1].endTime || 0) - (a[1].endTime || 0));
+
+    for (const [id, worker] of sorted) {
+      if (kept < keepLast) {
+        kept++;
+      } else {
+        toRemove.push(id);
+      }
+    }
+
+    for (const id of toRemove) {
+      this.workers.delete(id);
+    }
+
+    return toRemove.length;
   }
 
   /**
@@ -335,6 +462,11 @@ class FeatureTracker {
   }
 
   add(id, description, options = {}) {
+    // Check for duplicate
+    if (this.state.features.has(id)) {
+      return { error: `Feature ${id} already exists` };
+    }
+
     const feature = {
       id,
       description,
@@ -371,6 +503,27 @@ class FeatureTracker {
     return feature;
   }
 
+  remove(id) {
+    if (!this.state.features.has(id)) return false;
+    this.state.features.delete(id);
+    this.state.log("info", `Feature removed: ${id}`);
+    this.state.save();
+    return true;
+  }
+
+  assignWorker(featureId, workerId) {
+    const feature = this.state.features.get(featureId);
+    if (!feature) return null;
+
+    feature.workerId = workerId;
+    feature.attempts++;
+    feature.status = "in_progress";
+    feature.updatedAt = Date.now();
+    this.state.features.set(featureId, feature);
+    this.state.save();
+    return feature;
+  }
+
   complete(id, success = true) {
     return this.update(id, {
       status: success ? "completed" : "failed",
@@ -379,7 +532,6 @@ class FeatureTracker {
   }
 
   getReady() {
-    // Get features that are pending and have all dependencies met
     const completed = new Set(
       this.list()
         .filter(f => f.status === "completed")
@@ -393,6 +545,36 @@ class FeatureTracker {
   }
 
   setDependencies(id, dependencies) {
+    // Validate dependencies exist and check for circular deps
+    for (const dep of dependencies) {
+      if (dep === id) {
+        return { error: "Feature cannot depend on itself" };
+      }
+      if (!this.state.features.has(dep)) {
+        return { error: `Dependency ${dep} does not exist` };
+      }
+    }
+
+    // Check for circular dependencies
+    const visited = new Set();
+    const checkCircular = (fid) => {
+      if (visited.has(fid)) return true;
+      visited.add(fid);
+      const f = this.state.features.get(fid);
+      if (!f) return false;
+      for (const d of f.dependencies) {
+        if (d === id) return true; // Would create a cycle
+        if (checkCircular(d)) return true;
+      }
+      return false;
+    };
+
+    for (const dep of dependencies) {
+      if (checkCircular(dep)) {
+        return { error: `Circular dependency detected involving ${dep}` };
+      }
+    }
+
     return this.update(id, { dependencies });
   }
 }
@@ -407,7 +589,10 @@ class ConstraintManager {
   add(constraint) {
     const c = {
       id: `constraint-${Date.now()}`,
-      ...constraint,
+      type: constraint.type,
+      rule: constraint.rule,
+      patterns: constraint.patterns || [],
+      commands: constraint.commands || [],
       createdAt: Date.now(),
       enabled: true,
     };
@@ -420,6 +605,10 @@ class ConstraintManager {
     return this.state.constraints.filter(c => c.enabled);
   }
 
+  get(id) {
+    return this.state.constraints.find(c => c.id === id);
+  }
+
   remove(id) {
     const idx = this.state.constraints.findIndex(c => c.id === id);
     if (idx !== -1) {
@@ -430,11 +619,20 @@ class ConstraintManager {
     return false;
   }
 
+  disable(id) {
+    const c = this.state.constraints.find(c => c.id === id);
+    if (c) {
+      c.enabled = false;
+      this.state.save();
+      return true;
+    }
+    return false;
+  }
+
   check(action) {
     const violations = [];
     for (const constraint of this.list()) {
-      if (constraint.type === "file_deny") {
-        // Check if action involves denied file paths
+      if (constraint.type === "file_deny" && constraint.patterns?.length) {
         if (constraint.patterns.some(p => action.includes(p))) {
           violations.push({
             constraintId: constraint.id,
@@ -442,8 +640,7 @@ class ConstraintManager {
             message: `Action violates file deny rule: ${constraint.rule}`,
           });
         }
-      } else if (constraint.type === "command_deny") {
-        // Check for denied commands
+      } else if (constraint.type === "command_deny" && constraint.commands?.length) {
         if (constraint.commands.some(c => action.includes(c))) {
           violations.push({
             constraintId: constraint.id,
@@ -466,20 +663,20 @@ class CheckpointManager {
 
   async create(workingDir, message) {
     try {
-      const { execSync } = await import("child_process");
-
       // Stage all changes
       execSync("git add -A", { cwd: workingDir, stdio: "pipe" });
 
-      // Create commit
+      // Sanitize commit message (escape quotes)
       const timestamp = new Date().toISOString();
-      const commitMsg = `[checkpoint] ${message || timestamp}`;
+      const rawMsg = message || timestamp;
+      const sanitizedMsg = rawMsg.replace(/"/g, '\\"').replace(/\$/g, '\\$');
+      const commitMsg = `[checkpoint] ${sanitizedMsg}`;
+
       execSync(`git commit -m "${commitMsg}" --allow-empty`, {
         cwd: workingDir,
         stdio: "pipe"
       });
 
-      // Get commit hash
       const hash = execSync("git rev-parse HEAD", {
         cwd: workingDir,
         encoding: "utf-8"
@@ -509,7 +706,6 @@ class CheckpointManager {
     if (!checkpoint) return { error: "Checkpoint not found" };
 
     try {
-      const { execSync } = await import("child_process");
       execSync(`git reset --hard ${checkpoint.hash}`, {
         cwd: workingDir,
         stdio: "pipe"
@@ -524,6 +720,16 @@ class CheckpointManager {
   list() {
     return this.state.checkpoints;
   }
+
+  remove(id) {
+    const idx = this.state.checkpoints.findIndex(c => c.id === id);
+    if (idx !== -1) {
+      this.state.checkpoints.splice(idx, 1);
+      this.state.save();
+      return true;
+    }
+    return false;
+  }
 }
 
 // ─── MCP Server ──────────────────────────────────────────────────────────────
@@ -535,12 +741,28 @@ const constraints = new ConstraintManager(state);
 const checkpoints = new CheckpointManager(state);
 
 const server = new Server(
-  { name: "claude-workers", version: "1.0.0" },
+  { name: "claude-workers", version: "1.1.0" },
   { capabilities: { tools: {} } }
 );
 
 // Define all tools
 const tools = [
+  // ─── Health Check ───
+  {
+    name: "ping",
+    description: "Health check - verify the server is running",
+    inputSchema: { type: "object", properties: {} },
+    handler: async () => ({
+      status: "ok",
+      version: "1.1.0",
+      uptime: process.uptime(),
+      workers: {
+        running: workers.getRunningCount(),
+        total: workers.workers.size,
+      },
+    }),
+  },
+
   // ─── Session Management ───
   {
     name: "session_init",
@@ -564,10 +786,16 @@ const tools = [
             required: ["id", "description"],
           },
         },
+        clearExisting: { type: "boolean", description: "Clear existing features (default: true)" },
       },
       required: ["goal"],
     },
     handler: async (args) => {
+      // Clear existing features unless explicitly told not to
+      if (args.clearExisting !== false) {
+        state.features.clear();
+      }
+
       state.session = {
         id: `session-${Date.now()}`,
         goal: args.goal,
@@ -642,9 +870,9 @@ const tools = [
     description: "Reset the session, stopping all workers and clearing state",
     inputSchema: { type: "object", properties: {} },
     handler: async () => {
-      workers.stopAll();
+      const stopped = workers.stopAll();
       state.reset();
-      return { message: "Session reset. All workers stopped, state cleared." };
+      return { message: "Session reset. All workers stopped, state cleared.", workersStopped: stopped };
     },
   },
 
@@ -658,7 +886,10 @@ const tools = [
         task: { type: "string", description: "The task/prompt for the worker" },
         featureId: { type: "string", description: "Optional feature ID this worker is implementing" },
         workingDir: { type: "string", description: "Working directory (defaults to session dir)" },
+        model: { type: "string", description: "Claude model to use (e.g., sonnet, opus)" },
         timeout: { type: "number", description: "Timeout in ms (default: 600000 = 10min)" },
+        allowedTools: { type: "array", items: { type: "string" }, description: "Restrict tools available to worker" },
+        maxTurns: { type: "number", description: "Max agentic turns for the worker" },
       },
       required: ["task"],
     },
@@ -669,23 +900,30 @@ const tools = [
         return { error: "Task violates constraints", violations };
       }
 
-      // Update feature status
-      if (args.featureId) {
-        features.update(args.featureId, { status: "in_progress" });
+      try {
+        const workerId = await workers.spawn({
+          task: args.task,
+          featureId: args.featureId,
+          workingDir: args.workingDir || state.session?.workingDir || process.cwd(),
+          model: args.model,
+          timeout: args.timeout,
+          allowedTools: args.allowedTools,
+          maxTurns: args.maxTurns,
+        });
+
+        // Update feature with worker assignment
+        if (args.featureId) {
+          features.assignWorker(args.featureId, workerId);
+        }
+
+        return {
+          workerId,
+          message: `Worker started. Use worker_status to check progress.`,
+          featureId: args.featureId,
+        };
+      } catch (err) {
+        return { error: err.message };
       }
-
-      const workerId = await workers.spawn({
-        task: args.task,
-        featureId: args.featureId,
-        workingDir: args.workingDir || state.session?.workingDir || process.cwd(),
-        timeout: args.timeout,
-      });
-
-      return {
-        workerId,
-        message: `Worker started. Use worker_status to check progress.`,
-        featureId: args.featureId,
-      };
     },
   },
 
@@ -708,26 +946,30 @@ const tools = [
           },
         },
         workingDir: { type: "string" },
+        model: { type: "string" },
         timeout: { type: "number" },
       },
       required: ["tasks"],
     },
     handler: async (args) => {
-      const workerIds = await workers.spawnParallel(args.tasks, {
+      const { workerIds, errors } = await workers.spawnParallel(args.tasks, {
         workingDir: args.workingDir || state.session?.workingDir,
+        model: args.model,
         timeout: args.timeout,
       });
 
       // Update feature statuses
-      for (const task of args.tasks) {
-        if (task.featureId) {
-          features.update(task.featureId, { status: "in_progress" });
+      for (let i = 0; i < args.tasks.length; i++) {
+        const task = args.tasks[i];
+        if (task.featureId && workerIds[i]) {
+          features.assignWorker(task.featureId, workerIds[i]);
         }
       }
 
       return {
         workerIds,
         count: workerIds.length,
+        errors: errors.length > 0 ? errors : undefined,
         message: `Started ${workerIds.length} parallel workers.`,
       };
     },
@@ -750,7 +992,6 @@ const tools = [
         return { error: `Worker ${args.workerId} not found` };
       }
 
-      // Optionally tail output
       if (args.tailLines && status.output) {
         const lines = status.output.split("\n");
         status.output = lines.slice(-args.tailLines).join("\n");
@@ -764,18 +1005,32 @@ const tools = [
     name: "worker_status_all",
     description: "Get status of all workers",
     inputSchema: { type: "object", properties: {} },
-    handler: async () => {
-      return {
-        workers: workers.getAllStatus().map(w => ({
-          id: w.id,
-          featureId: w.featureId,
-          status: w.status,
-          duration: w.duration,
-          exitCode: w.exitCode,
-          outputLength: w.outputLength,
-        })),
-      };
+    handler: async () => ({
+      workers: workers.getAllStatus().map(w => ({
+        id: w.id,
+        featureId: w.featureId,
+        status: w.status,
+        duration: w.duration,
+        exitCode: w.exitCode,
+        outputLength: w.outputLength,
+      })),
+      running: workers.getRunningCount(),
+      completed: workers.completedWorkers.slice(-10),
+    }),
+  },
+
+  {
+    name: "worker_wait",
+    description: "Wait for a worker to complete",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workerId: { type: "string", description: "Worker ID to wait for" },
+        timeout: { type: "number", description: "Max wait time in ms (default: 300000 = 5min)" },
+      },
+      required: ["workerId"],
     },
+    handler: async (args) => workers.waitFor(args.workerId, args.timeout || 300000),
   },
 
   {
@@ -791,6 +1046,31 @@ const tools = [
     handler: async (args) => {
       const success = workers.stop(args.workerId);
       return { success, message: success ? "Worker stopped" : "Failed to stop worker" };
+    },
+  },
+
+  {
+    name: "worker_stop_all",
+    description: "Stop all running workers",
+    inputSchema: { type: "object", properties: {} },
+    handler: async () => {
+      const stopped = workers.stopAll();
+      return { stopped, message: `Stopped ${stopped} workers` };
+    },
+  },
+
+  {
+    name: "worker_cleanup",
+    description: "Clean up completed workers to free memory",
+    inputSchema: {
+      type: "object",
+      properties: {
+        keepLast: { type: "number", description: "Number of completed workers to keep (default: 10)" },
+      },
+    },
+    handler: async (args) => {
+      const removed = workers.cleanup(args.keepLast || 10);
+      return { removed, message: `Cleaned up ${removed} completed workers` };
     },
   },
 
@@ -828,11 +1108,29 @@ const tools = [
       required: ["id", "description"],
     },
     handler: async (args) => {
-      const feature = features.add(args.id, args.description, {
+      const result = features.add(args.id, args.description, {
         priority: args.priority,
         dependencies: args.dependencies,
       });
-      return { feature, message: "Feature added" };
+      if (result.error) return result;
+      return { feature: result, message: "Feature added" };
+    },
+  },
+
+  {
+    name: "feature_get",
+    description: "Get a specific feature by ID",
+    inputSchema: {
+      type: "object",
+      properties: {
+        featureId: { type: "string" },
+      },
+      required: ["featureId"],
+    },
+    handler: async (args) => {
+      const feature = features.get(args.featureId);
+      if (!feature) return { error: `Feature ${args.featureId} not found` };
+      return { feature };
     },
   },
 
@@ -861,15 +1159,29 @@ const tools = [
   },
 
   {
+    name: "feature_remove",
+    description: "Remove a feature",
+    inputSchema: {
+      type: "object",
+      properties: {
+        featureId: { type: "string" },
+      },
+      required: ["featureId"],
+    },
+    handler: async (args) => {
+      const success = features.remove(args.featureId);
+      return { success, message: success ? "Feature removed" : "Feature not found" };
+    },
+  },
+
+  {
     name: "feature_list",
     description: "List all features and their status",
     inputSchema: { type: "object", properties: {} },
-    handler: async () => {
-      return {
-        features: features.list(),
-        ready: features.getReady().map(f => f.id),
-      };
-    },
+    handler: async () => ({
+      features: features.list(),
+      ready: features.getReady().map(f => f.id),
+    }),
   },
 
   {
@@ -884,11 +1196,10 @@ const tools = [
       required: ["featureId", "dependencies"],
     },
     handler: async (args) => {
-      const feature = features.setDependencies(args.featureId, args.dependencies);
-      if (!feature) {
-        return { error: `Feature ${args.featureId} not found` };
-      }
-      return { feature };
+      const result = features.setDependencies(args.featureId, args.dependencies);
+      if (!result) return { error: `Feature ${args.featureId} not found` };
+      if (result.error) return result;
+      return { feature: result };
     },
   },
 
@@ -916,8 +1227,22 @@ const tools = [
     name: "constraint_list",
     description: "List all active constraints",
     inputSchema: { type: "object", properties: {} },
-    handler: async () => {
-      return { constraints: constraints.list() };
+    handler: async () => ({ constraints: constraints.list() }),
+  },
+
+  {
+    name: "constraint_remove",
+    description: "Remove a constraint by ID",
+    inputSchema: {
+      type: "object",
+      properties: {
+        constraintId: { type: "string" },
+      },
+      required: ["constraintId"],
+    },
+    handler: async (args) => {
+      const success = constraints.remove(args.constraintId);
+      return { success, message: success ? "Constraint removed" : "Constraint not found" };
     },
   },
 
@@ -951,22 +1276,17 @@ const tools = [
         workingDir: { type: "string" },
       },
     },
-    handler: async (args) => {
-      const result = await checkpoints.create(
-        args.workingDir || state.session?.workingDir || process.cwd(),
-        args.message
-      );
-      return result;
-    },
+    handler: async (args) => checkpoints.create(
+      args.workingDir || state.session?.workingDir || process.cwd(),
+      args.message
+    ),
   },
 
   {
     name: "checkpoint_list",
     description: "List all checkpoints",
     inputSchema: { type: "object", properties: {} },
-    handler: async () => {
-      return { checkpoints: checkpoints.list() };
-    },
+    handler: async () => ({ checkpoints: checkpoints.list() }),
   },
 
   {
@@ -980,11 +1300,25 @@ const tools = [
       },
       required: ["checkpointId"],
     },
+    handler: async (args) => checkpoints.rollback(
+      args.checkpointId,
+      args.workingDir || state.session?.workingDir || process.cwd()
+    ),
+  },
+
+  {
+    name: "checkpoint_remove",
+    description: "Remove a checkpoint (does not affect git history)",
+    inputSchema: {
+      type: "object",
+      properties: {
+        checkpointId: { type: "string" },
+      },
+      required: ["checkpointId"],
+    },
     handler: async (args) => {
-      return await checkpoints.rollback(
-        args.checkpointId,
-        args.workingDir || state.session?.workingDir || process.cwd()
-      );
+      const success = checkpoints.remove(args.checkpointId);
+      return { success, message: success ? "Checkpoint removed" : "Checkpoint not found" };
     },
   },
 
@@ -1040,11 +1374,22 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   }
 });
 
+// Graceful shutdown
+const shutdown = () => {
+  state.log("info", "Shutting down - stopping all workers");
+  workers.stopAll();
+  state.save();
+  process.exit(0);
+};
+
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
+
 // Start server
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  state.log("info", "Claude Workers MCP server started");
+  state.log("info", "Claude Workers MCP server started (v1.1.0)");
 }
 
 main().catch(console.error);
