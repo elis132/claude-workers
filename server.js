@@ -13,18 +13,62 @@ import {
   ListToolsRequestSchema,
   CallToolRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
-import { spawn, execSync } from "child_process";
+import { spawn } from "child_process";
 import { EventEmitter } from "events";
 import fs from "fs";
 import path from "path";
 import os from "os";
+import { pathToFileURL } from "url";
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
+const APP_VERSION = "1.1.1";
 const STATE_FILE = path.join(os.homedir(), ".claude-workers", "state.json");
 const MAX_OUTPUT_SIZE = 500000; // 500KB max output per worker
+const MAX_STDERR_SIZE = 50000; // 50KB max stderr per worker
 const MAX_WORKERS = 10; // Max concurrent workers
 const DEFAULT_TIMEOUT = 600000; // 10 minutes
+const DEFAULT_WAIT_TIMEOUT = 300000; // 5 minutes
+const CHECKPOINT_HASH_RE = /^[0-9a-f]{7,40}$/i;
+
+function sanitizeCheckpointMessage(message) {
+  const text = (message || new Date().toISOString()).toString().trim();
+  return text.replace(/[\r\n\t]+/g, " ").replace(/[^\x20-\x7E]/g, "").slice(0, 200).trim();
+}
+
+function isValidCheckpointHash(hash) {
+  return CHECKPOINT_HASH_RE.test((hash || "").trim());
+}
+
+function runCommand(command, args, options = {}) {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(command, args, {
+      cwd: options.cwd,
+      env: { ...process.env, ...(options.env || {}) },
+      shell: false,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    let stdout = "";
+    let stderr = "";
+
+    proc.stdout.on("data", (data) => {
+      stdout += data.toString();
+    });
+    proc.stderr.on("data", (data) => {
+      stderr += data.toString();
+    });
+    proc.on("error", reject);
+    proc.on("close", (code) => {
+      if (code !== 0) {
+        reject(new Error(stderr.trim() || `Command failed with exit code ${code}`));
+        return;
+      }
+      resolve({ stdout, stderr });
+    });
+  });
+}
 
 // ─── State Management ────────────────────────────────────────────────────────
 
@@ -65,7 +109,14 @@ class StateManager {
         checkpoints: this.checkpoints,
         logs: this.logs.slice(-500),
       };
-      fs.writeFileSync(STATE_FILE, JSON.stringify(data, null, 2));
+      const tmpFile = `${STATE_FILE}.tmp`;
+      fs.writeFileSync(tmpFile, JSON.stringify(data, null, 2));
+      try {
+        fs.renameSync(tmpFile, STATE_FILE);
+      } catch {
+        if (fs.existsSync(STATE_FILE)) fs.unlinkSync(STATE_FILE);
+        fs.renameSync(tmpFile, STATE_FILE);
+      }
     } catch (err) {
       console.error(`Failed to save state: ${err.message}`);
     }
@@ -146,7 +197,8 @@ class WorkerManager extends EventEmitter {
     // Spawn claude process
     const proc = spawn("claude", args, {
       cwd: workingDir,
-      shell: true,
+      shell: false,
+      windowsHide: true,
       stdio: ["pipe", "pipe", "pipe"],
       env: { ...process.env },
     });
@@ -164,6 +216,8 @@ class WorkerManager extends EventEmitter {
       exitCode: null,
       process: proc,
       timeoutTimer: null,
+      stopRequested: false,
+      timedOut: false,
     };
 
     this.workers.set(workerId, worker);
@@ -180,8 +234,8 @@ class WorkerManager extends EventEmitter {
     // Capture stderr with size limit
     proc.stderr.on("data", (data) => {
       const chunk = data.toString();
-      if (worker.stderr.length < 50000) {
-        worker.stderr += chunk.slice(0, 50000 - worker.stderr.length);
+      if (worker.stderr.length < MAX_STDERR_SIZE) {
+        worker.stderr += chunk.slice(0, MAX_STDERR_SIZE - worker.stderr.length);
       }
     });
 
@@ -194,7 +248,13 @@ class WorkerManager extends EventEmitter {
       }
 
       worker.exitCode = code;
-      worker.status = code === 0 ? "completed" : "failed";
+      if (worker.timedOut) {
+        worker.status = "timeout";
+      } else if (worker.stopRequested) {
+        worker.status = "stopped";
+      } else {
+        worker.status = code === 0 ? "completed" : "failed";
+      }
       worker.endTime = Date.now();
       worker.duration = worker.endTime - worker.startTime;
       worker.process = null; // Clear process reference
@@ -234,8 +294,9 @@ class WorkerManager extends EventEmitter {
     if (timeout > 0) {
       worker.timeoutTimer = setTimeout(() => {
         if (worker.status === "running") {
-          this.stop(workerId);
+          worker.timedOut = true;
           worker.status = "timeout";
+          this.stop(workerId);
           this.state.log("warn", `Worker ${workerId} timed out after ${timeout}ms`);
         }
       }, timeout);
@@ -249,47 +310,57 @@ class WorkerManager extends EventEmitter {
    * Spawn multiple workers in parallel
    */
   async spawnParallel(tasks, options = {}) {
-    const workerIds = [];
-    const errors = [];
+    const results = [];
 
-    for (const task of tasks) {
+    for (const taskItem of tasks) {
+      const task = typeof taskItem === "string" ? taskItem : taskItem.task;
+      const featureId = typeof taskItem === "string" ? null : taskItem.featureId;
       try {
-        const id = await this.spawn({
+        const workerId = await this.spawn({
           ...options,
-          task: typeof task === "string" ? task : task.task,
-          featureId: typeof task === "string" ? null : task.featureId,
+          task,
+          featureId,
         });
-        workerIds.push(id);
+        results.push({ task, featureId, workerId });
       } catch (err) {
-        errors.push({ task: typeof task === "string" ? task : task.task, error: err.message });
+        results.push({ task, featureId, error: err.message });
       }
     }
 
-    return { workerIds, errors };
+    return results;
   }
 
   /**
    * Wait for a worker to complete
    */
-  async waitFor(workerId, timeoutMs = 300000) {
+  async waitFor(workerId, timeoutMs = DEFAULT_WAIT_TIMEOUT) {
     const worker = this.workers.get(workerId);
     if (!worker) return { error: `Worker ${workerId} not found` };
     if (worker.status !== "running") return this.getStatus(workerId);
 
     return new Promise((resolve) => {
-      const timeout = setTimeout(() => {
+      const finish = () => {
+        clearTimeout(timeoutTimer);
+        this.off("exit", onExit);
+        this.off("error", onError);
+        resolve(this.getStatus(workerId));
+      };
+
+      const onExit = (id) => {
+        if (id === workerId) finish();
+      };
+      const onError = (id) => {
+        if (id === workerId) finish();
+      };
+
+      const timeoutTimer = setTimeout(() => {
+        this.off("exit", onExit);
+        this.off("error", onError);
         resolve({ error: "Wait timeout", workerId, status: worker.status });
       }, timeoutMs);
 
-      const checkComplete = () => {
-        if (worker.status !== "running") {
-          clearTimeout(timeout);
-          resolve(this.getStatus(workerId));
-        } else {
-          setTimeout(checkComplete, 1000);
-        }
-      };
-      checkComplete();
+      this.on("exit", onExit);
+      this.on("error", onError);
     });
   }
 
@@ -342,14 +413,19 @@ class WorkerManager extends EventEmitter {
         clearTimeout(worker.timeoutTimer);
         worker.timeoutTimer = null;
       }
+      worker.stopRequested = true;
 
       // On Windows, we need to kill the process tree
       if (process.platform === "win32") {
-        spawn("taskkill", ["/pid", String(worker.process.pid), "/f", "/t"], { shell: true });
+        spawn("taskkill", ["/pid", String(worker.process.pid), "/f", "/t"], {
+          shell: false,
+          windowsHide: true,
+          stdio: "ignore",
+        });
       } else {
         worker.process.kill("SIGTERM");
       }
-      worker.status = "stopped";
+      if (!worker.timedOut) worker.status = "stopped";
       this.state.log("info", `Worker ${workerId} stopped`);
       return true;
     } catch (err) {
@@ -661,26 +737,27 @@ class CheckpointManager {
     this.state = state;
   }
 
+  async runGit(args, workingDir) {
+    return runCommand("git", args, { cwd: workingDir });
+  }
+
   async create(workingDir, message) {
     try {
-      // Stage all changes
-      execSync("git add -A", { cwd: workingDir, stdio: "pipe" });
+      if (!workingDir || !fs.existsSync(workingDir)) {
+        return { error: `Working directory not found: ${workingDir}` };
+      }
+      await this.runGit(["add", "-A"], workingDir);
 
-      // Sanitize commit message (escape quotes)
-      const timestamp = new Date().toISOString();
-      const rawMsg = message || timestamp;
-      const sanitizedMsg = rawMsg.replace(/"/g, '\\"').replace(/\$/g, '\\$');
+      const sanitizedMsg = sanitizeCheckpointMessage(message);
       const commitMsg = `[checkpoint] ${sanitizedMsg}`;
 
-      execSync(`git commit -m "${commitMsg}" --allow-empty`, {
-        cwd: workingDir,
-        stdio: "pipe"
-      });
+      await this.runGit(["commit", "-m", commitMsg, "--allow-empty"], workingDir);
 
-      const hash = execSync("git rev-parse HEAD", {
-        cwd: workingDir,
-        encoding: "utf-8"
-      }).trim();
+      const { stdout } = await this.runGit(["rev-parse", "HEAD"], workingDir);
+      const hash = stdout.trim();
+      if (!isValidCheckpointHash(hash)) {
+        return { error: "Invalid git hash returned for checkpoint" };
+      }
 
       const checkpoint = {
         id: `cp-${Date.now()}`,
@@ -704,12 +781,13 @@ class CheckpointManager {
   async rollback(checkpointId, workingDir) {
     const checkpoint = this.state.checkpoints.find(c => c.id === checkpointId);
     if (!checkpoint) return { error: "Checkpoint not found" };
+    if (!isValidCheckpointHash(checkpoint.hash)) return { error: "Invalid checkpoint hash" };
 
     try {
-      execSync(`git reset --hard ${checkpoint.hash}`, {
-        cwd: workingDir,
-        stdio: "pipe"
-      });
+      if (!workingDir || !fs.existsSync(workingDir)) {
+        return { error: `Working directory not found: ${workingDir}` };
+      }
+      await this.runGit(["reset", "--hard", checkpoint.hash], workingDir);
       this.state.log("info", `Rolled back to checkpoint: ${checkpoint.hash.substring(0, 8)}`);
       return { success: true, hash: checkpoint.hash };
     } catch (err) {
@@ -741,7 +819,7 @@ const constraints = new ConstraintManager(state);
 const checkpoints = new CheckpointManager(state);
 
 const server = new Server(
-  { name: "claude-workers", version: "1.1.0" },
+  { name: "claude-workers", version: APP_VERSION },
   { capabilities: { tools: {} } }
 );
 
@@ -754,7 +832,7 @@ const tools = [
     inputSchema: { type: "object", properties: {} },
     handler: async () => ({
       status: "ok",
-      version: "1.1.0",
+      version: APP_VERSION,
       uptime: process.uptime(),
       workers: {
         running: workers.getRunningCount(),
@@ -952,17 +1030,42 @@ const tools = [
       required: ["tasks"],
     },
     handler: async (args) => {
-      const { workerIds, errors } = await workers.spawnParallel(args.tasks, {
+      const allowedTasks = [];
+      const errors = [];
+
+      for (const taskItem of args.tasks) {
+        const violations = constraints.check(taskItem.task);
+        if (violations.length > 0) {
+          errors.push({
+            task: taskItem.task,
+            featureId: taskItem.featureId,
+            error: "Task violates constraints",
+            violations,
+          });
+          continue;
+        }
+        allowedTasks.push(taskItem);
+      }
+
+      const results = await workers.spawnParallel(allowedTasks, {
         workingDir: args.workingDir || state.session?.workingDir,
         model: args.model,
         timeout: args.timeout,
       });
 
-      // Update feature statuses
-      for (let i = 0; i < args.tasks.length; i++) {
-        const task = args.tasks[i];
-        if (task.featureId && workerIds[i]) {
-          features.assignWorker(task.featureId, workerIds[i]);
+      const workerIds = [];
+      for (const result of results) {
+        if (result.workerId) {
+          workerIds.push(result.workerId);
+          if (result.featureId) {
+            features.assignWorker(result.featureId, result.workerId);
+          }
+        } else if (result.error) {
+          errors.push({
+            task: result.task,
+            featureId: result.featureId,
+            error: result.error,
+          });
         }
       }
 
@@ -1030,7 +1133,7 @@ const tools = [
       },
       required: ["workerId"],
     },
-    handler: async (args) => workers.waitFor(args.workerId, args.timeout || 300000),
+    handler: async (args) => workers.waitFor(args.workerId, args.timeout ?? DEFAULT_WAIT_TIMEOUT),
   },
 
   {
@@ -1389,7 +1492,25 @@ process.on("SIGTERM", shutdown);
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  state.log("info", "Claude Workers MCP server started (v1.1.0)");
+  state.log("info", `Claude Workers MCP server started (v${APP_VERSION})`);
 }
 
-main().catch(console.error);
+const entryPath = process.argv[1] ? pathToFileURL(path.resolve(process.argv[1])).href : "";
+if (import.meta.url === entryPath) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}
+
+export {
+  APP_VERSION,
+  StateManager,
+  WorkerManager,
+  FeatureTracker,
+  ConstraintManager,
+  CheckpointManager,
+  sanitizeCheckpointMessage,
+  isValidCheckpointHash,
+  runCommand,
+};

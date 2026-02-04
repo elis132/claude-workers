@@ -1,6 +1,8 @@
-# Claude Workers v1.1.0
+# Claude Workers v1.1.1
 
 Windows-compatible MCP server for orchestrating parallel Claude Code workers.
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 ## Features
 
@@ -16,14 +18,15 @@ Windows-compatible MCP server for orchestrating parallel Claude Code workers.
 ## Installation
 
 ```bash
-cd D:\Dev\Tools\claude-workers
+git clone https://github.com/elis132/claude-workers.git
+cd claude-workers
 npm install
 ```
 
 ## Register with Claude Code
 
 ```bash
-claude mcp add claude-workers -- node D:/Dev/Tools/claude-workers/server.js
+claude mcp add claude-workers -- node /absolute/path/to/claude-workers/server.js
 ```
 
 ## Tools (27 total)
@@ -142,15 +145,17 @@ claude -p "task" --dangerously-skip-permissions [-m model] [--max-turns N]
 
 This makes it fully Windows-compatible (no tmux required).
 
-## v1.1.0 Changes
+## v1.1.1 Changes
 
 ### Bug Fixes
-- Fixed timeout timer not cleared on process exit (memory leak)
-- Fixed worker memory leak - added cleanup mechanism
-- Fixed undefined array checks in constraint validation
-- Fixed shell injection in checkpoint commit messages
-- Fixed taskkill PID type conversion for Windows
-- Added output size limits (500KB per worker)
+- Removed shell execution for worker and taskkill process spawning
+- Replaced string-based git shell commands with arg-safe command execution
+- Added checkpoint hash validation before rollback
+- Fixed `worker_start_parallel` constraint enforcement
+- Fixed feature assignment mismatch in `worker_start_parallel` when some starts fail
+- Fixed `worker_wait` timeout polling leak by using exit/error event listeners
+- Fixed stop/timeout race where worker exit could overwrite final status
+- Made state writes safer via temporary file + rename
 
 ### New Features
 - `ping` - Health check tool
@@ -171,4 +176,4 @@ This makes it fully Windows-compatible (no tmux required).
 
 ## License
 
-MIT
+MIT - see [LICENSE](LICENSE)
